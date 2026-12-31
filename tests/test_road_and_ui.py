@@ -151,3 +151,23 @@ def test_opens_as_a_window_and_f_switches_full_screen(monkeypatch):
     keys[:] = [pygame.K_f, None]
     dashboard.run_dashboard(app)
     assert "second monitor" in said[-1] and seen[-1][0] < 1000
+
+
+def test_window_never_opens_off_screen(tmp_path, monkeypatch):
+    import json
+
+    from fsd import settings
+    from fsd.ui.dashboard import on_screen
+
+    main, second = (0, 0, 2560, 1400), (2560, 0, 4480, 1040)
+    corner = (2560 - 800 - 16, 64)
+    assert on_screen((3032, 1628), 800, 450, [main]) == corner            # the user's saved spot
+    assert on_screen((3032, 1628), 800, 450, [main, second]) == corner
+    assert on_screen((3000, 200), 800, 450, [main, second]) == (3000, 200)
+    assert on_screen((2100, 1100), 800, 450, [main]) == (1760, 950)       # half off: pulled back in
+    f = tmp_path / "settings.json"
+    monkeypatch.setattr(settings, "SETTINGS_FILE", f)
+    f.write_text(json.dumps({"ui_pos": [3032, 1628], "ui_overlay": False}))
+    assert settings.Settings.load().ui_pos is None
+    f.write_text(json.dumps({"ui_pos": [100, 100], "ui_fullscreen": False}))
+    assert settings.Settings.load().ui_pos == [100, 100]

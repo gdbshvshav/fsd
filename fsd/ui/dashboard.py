@@ -62,6 +62,51 @@ class Ease:
         return self.v
 
 
+def monitor_areas() -> list[tuple[int, int, int, int]]:
+    """Every screen's usable area (left, top, right, bottom), main screen first. [] if unknown."""
+    if os.name != "nt":
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    class Info(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("full", wintypes.RECT), ("work", wintypes.RECT),
+                    ("flags", wintypes.DWORD)]
+
+    found = []
+    try:
+        u = ctypes.WinDLL("user32")
+        proc_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
+                                    ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+        u.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(Info)]
+        u.EnumDisplayMonitors.argtypes = [wintypes.HDC, ctypes.c_void_p, proc_t, wintypes.LPARAM]
+
+        def each(mon, _dc, _rect, _data):
+            i = Info(size=ctypes.sizeof(Info))
+            if u.GetMonitorInfoW(mon, ctypes.byref(i)):
+                r = i.work
+                found.append((not i.flags & 1, (r.left, r.top, r.right, r.bottom)))
+            return True
+
+        u.EnumDisplayMonitors(None, None, proc_t(each), 0)
+    except Exception:  # noqa: BLE001
+        return []
+    return [r for _, r in sorted(found)]
+
+
+def on_screen(pos, w: int, h: int, areas) -> tuple[int, int]:
+    """Where to open the floating window: the saved spot if it's really on a screen (nudged so all of
+    it shows), otherwise the top-right corner of the main screen."""
+    if not areas:
+        return int(pos[0]), int(pos[1])
+    cx, cy = pos[0] + w / 2, pos[1] + h / 2
+    for left, top, right, bottom in areas:
+        if left <= cx < right and top <= cy < bottom:
+            return int(max(left, min(pos[0], right - w))), int(max(top, min(pos[1], bottom - h)))
+    left, top, right, _ = areas[0]
+    return int(max(left, right - w - 16)), top + 64
+
+
 def run_dashboard(app) -> None:
     """Show the FSD window until it's closed; reopens it when you change its size or go full screen."""
     while True:
@@ -92,7 +137,7 @@ class Dashboard:
             self.W, self.H = int(st.ui_size[0]), int(st.ui_size[1])
             if self.W == 640 and self.H == 360:          # old default -> bigger default for the camera view
                 self.W, self.H = 800, 450
-            x, y = st.ui_pos or (sizes[0][0] - self.W - 16, 64)
+            x, y = on_screen(st.ui_pos or (sizes[0][0] - self.W - 16, 64), self.W, self.H, monitor_areas())
         else:
             self.W, self.H = sizes[monitor]
             x, y = sum(s[0] for s in sizes[:monitor]), 0

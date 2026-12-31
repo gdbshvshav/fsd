@@ -146,6 +146,8 @@ class Settings:
             try:
                 raw = json.loads(SETTINGS_FILE.read_text())
                 cal = raw.pop("calibration", {}) or {}
+                if "ui_fullscreen" not in raw:       # position saved by an old version: may be off screen
+                    raw.pop("ui_pos", None)
                 for k, v in raw.items():
                     if hasattr(s, k):
                         setattr(s, k, v)
