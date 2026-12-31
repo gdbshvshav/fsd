@@ -240,7 +240,7 @@ class Dashboard:
     def run(self) -> None:
         dt = 1 / 60
         running = True
-        while running:
+        while running and not self.app.restart_wanted:
             for ev in pygame.event.get():
                 if ev.type == pygame.QUIT:
                     running = False
@@ -291,6 +291,9 @@ class Dashboard:
         if ev.key == pygame.K_h and hasattr(self.app, "run_health"):
             import threading
             threading.Thread(target=self.app.run_health, daemon=True).start()
+        if ev.key == pygame.K_F5:
+            import threading
+            threading.Thread(target=self.app.updater.update_now, daemon=True).start()
         if ev.key == pygame.K_d and hasattr(self.app, "toggle_dev_view"):
             self.app.toggle_dev_view()
         if ev.key == pygame.K_v:

@@ -38,6 +38,7 @@ from .perception.calibrate import auto_calibrate
 from .planning.planner import Planner
 from .settings import Settings
 from .ui.draw_debug import annotate
+from .updater import RESTART_CODE, Updater
 from .winput import VK, Actuator, InputMonitor, roblox_client_rect, roblox_focused
 from .world import Mode, Plan, World
 
@@ -110,6 +111,8 @@ class App:
             self.settings.save()
         from .report import Reporter
         self.reporter = Reporter(self)
+        self.restart_wanted = False      # set by the updater; the dashboard then closes for a restart
+        self.updater = Updater(self.learner.say, self._idle, self._request_restart)
         self.dev_view = False
         self._snap = Snapshot()
         self._lock = threading.Lock()
@@ -136,6 +139,7 @@ class App:
             VK[self.settings.record_key]: self.toggle_training,
             VK[self.settings.camera_key]: self.aim_camera,
             VK["F4"]: self.start_calibration,
+            VK["F5"]: lambda: self.updater.update_now() if roblox_focused() else None,
             VK["F6"]: self.rollback,
             VK["F7"]: self.open_prompt,
             VK["F9"]: self.toggle_ui,
@@ -165,7 +169,16 @@ class App:
         except (OSError, TypeError, ValueError):
             pass
 
+    def _idle(self) -> bool:
+        """True when a restart wouldn't interrupt anything."""
+        return not (self.engaged or self.prompt_open or self.trainrec.on or self.learner.busy)
+
+    def _request_restart(self) -> None:
+        self.restart_wanted = True
+
     def toggle_engage(self) -> None:
+        if self.restart_wanted:
+            return
         if self.engaged:
             self.disengage("F1")
             return
@@ -552,6 +565,8 @@ class App:
         self.actuator.start()
         self.inputs.start()
         self.learner.start()
+        if os.environ.get("FSD_LAUNCHER") and not self.dry_run:   # only start.bat can restart us
+            self.updater.start()
         if getattr(self.capture, "error", ""):
             self.learner.say(self.capture.error)
         threading.Thread(target=self.control_loop, name="control", daemon=True).start()
@@ -594,6 +609,7 @@ class App:
     def shutdown(self) -> None:
         discord().embed("FSD closed", "", GREY)
         discord().stop()
+        self.updater.stop()
         self.engaged = False
         self.actuator.stop()
         self._stop.set()
@@ -629,6 +645,8 @@ def main() -> None:
         print("FSD crashed:", log_error("dashboard"))
         app.shutdown()
         sys.exit(3)          # start.bat sees this and restarts the app
+    if app.restart_wanted:
+        sys.exit(RESTART_CODE)   # start.bat installs the update and starts again
 
 
 if __name__ == "__main__":

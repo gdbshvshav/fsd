@@ -23,15 +23,24 @@ A camera-based "Full Self-Driving" system for **Emergency Response: Liberty Coun
 ## Setup (once)
 
 1. Install **Python 3.11 or 3.12** from python.org and tick *Add python.exe to PATH*.
-2. Download this repo (green **Code** button, then **Download ZIP**) and unzip it.
-3. Double-click **`setup.bat`**. It installs everything, including GPU PyTorch (about 2.5 GB).
+2. Download **`ERLC-FSD.bat`** from this repo and double-click it. If FSD is already on the PC it opens that copy, otherwise it downloads FSD (GitHub sign-in once).
+3. The first start installs everything, including GPU PyTorch (about 2.5 GB).
 4. Optional but recommended: open `.env` in Notepad and paste your free keys:
    - Gemini: https://aistudio.google.com/apikey
    - Groq: https://console.groq.com/keys
 
+## Updates
+
+They install by themselves. FSD gets the newest version from GitHub every time it starts, and
+checks again every 2 minutes while it's open. When there's a new one it says "Update ready", waits
+until FSD has been off for a minute, then restarts into it. **F5** does it right away. It never restarts while FSD is driving,
+the training recorder is on or you're typing a note. Your settings, learned values and recordings
+(`data/`) are kept. Edits to the program files, including `.env`, are replaced by the GitHub version,
+so change those on GitHub.
+
 ## Driving
 
-1. Run **`start.bat`**. The dashboard opens on your second monitor, or as a window.
+1. Double-click the **ERLC FSD** icon on your desktop (`start.bat` makes it the first time you run it). The dashboard opens on your second monitor, or as a window.
 2. In ER:LC, use the **default chase camera** behind the car.
 3. **Calibrate once:** drive slowly in the middle of a straight, marked lane and press **F4**. If it says it couldn't see the lines, use `tools.bat` → 2 and click them yourself.
 4. Click into Roblox and press **F1**.
@@ -44,6 +53,7 @@ A camera-based "Full Self-Driving" system for **Emergency Response: Liberty Coun
 | **F2** | Training recorder on / off |
 | **F3** | Re-aim the camera now |
 | **F4** | Auto-calibrate |
+| **F5** | Check GitHub for an update and install it now (in Roblox or the FSD window) |
 | **F6** | Undo the last learned fix |
 | **F7** | Open the "What went wrong?" box |
 | **C** (on the dashboard) | Show / hide the camera debug view |

@@ -3,16 +3,21 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["fsd/**", "tests/**", ".github/workflows/windows-check.yml"]
+    paths: ["fsd/**", "tests/**", "start.bat", "make_shortcut.ps1", "ERLC-FSD.bat", ".github/workflows/windows-check.yml"]
 jobs:
   ontop:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: start.bat updates, restarts after an update and makes the desktop icon
+        timeout-minutes: 5
+        run: python tests/win_update_check.py
       - run: python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
       - run: python -m pip install numpy opencv-python pygame-ce requests mss pytest ultralytics rapidocr-onnxruntime
       - name: Unit tests + real ER:LC screenshot tests

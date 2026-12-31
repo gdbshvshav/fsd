@@ -1,5 +1,6 @@
 @echo off
 setlocal
+set "SELF=%~f0"
 cd /d "%~dp0"
 
 rem ===== Auto-update from GitHub (runs every start) =====
@@ -18,9 +19,10 @@ if /i not "%~1"=="--no-update" (
       echo First update: a GitHub sign-in window may pop up once. Sign in with your GitHub account.
     )
     echo Checking GitHub for updates...
-    git fetch -q origin main && git reset -q --hard origin/main && (
-      for /f %%h in ('git rev-parse --short HEAD') do echo Up to date ^(%%h^).
-    ) || echo Couldn't reach GitHub, starting the version you have.
+    git fetch -q origin main || echo Couldn't reach GitHub, using what is already downloaded.
+    git reset -q --hard origin/main && (
+      for /f %%h in ('git rev-parse --short HEAD') do echo Running version %%h.
+    )
   ) || echo Git isn't available, skipping updates.
   call "%~f0" --no-update %*
   exit /b
@@ -44,15 +46,26 @@ if not "%REQHASH%"=="%OLDHASH%" (
 )
 
 if not exist .env if exist .env.example copy .env.example .env >nul
+
+rem ===== Desktop + Start menu icon (made once; delete it and it stays deleted) =====
+if not exist .venv\shortcut_ok (
+  powershell -NoProfile -ExecutionPolicy Bypass -File make_shortcut.ps1 && (echo ok> .venv\shortcut_ok)
+)
+
 shift
 rem ===== Run. Only closing the FSD window ends it; a crash restarts it. =====
 set RESTARTS=0
+set FSD_LAUNCHER=1
 :run
 python -m fsd %1 %2 %3 %4 %5
-if %errorlevel%==0 exit /b 0
+set CODE=%errorlevel%
+if %CODE%==0 exit /b 0
+rem 10 = an update was downloaded while FSD was open: install it and start again.
+if %CODE%==10 "%SELF%" %1 %2 %3 %4 %5
 set /a RESTARTS+=1
 if %RESTARTS% geq 5 (
   echo FSD crashed 5 times in a row. Send Claude the file data\logs\errors.log
+  powershell -NoProfile -Command "Add-Type -AssemblyName PresentationFramework; [void][Windows.MessageBox]::Show('FSD crashed 5 times in a row. Send Claude the file data\logs\errors.log','ERLC FSD')"
   pause
   exit /b 1
 )
