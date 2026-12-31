@@ -294,7 +294,7 @@ class Actuator:
         self._stop = threading.Event()
         self.pressed_log: list[str] = []  # for the recorder: keys held this tick
         self.last_cmd = 0.0
-        self.max_age = 0.3                # no fresh command for this long -> release W/A/S/D
+        self.max_age = 0.5                # no fresh command for this long -> release W/A/S/D
         self.stale = False
         from .control.steer_model import SteerObserver
         self.steer_obs = SteerObserver()

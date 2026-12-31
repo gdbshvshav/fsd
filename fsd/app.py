@@ -455,7 +455,7 @@ class App:
             pair = self.prep(frame)
             frame = pair.work
             now = time.perf_counter()
-            dt = min(0.2, now - last_t)
+            dt = min(0.5, now - last_t)
             last_t = now
             p = self.store.snapshot()
 

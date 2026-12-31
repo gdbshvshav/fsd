@@ -102,7 +102,7 @@ class SpeedEstimator:
         if self.t is None:
             self.t = t
             return
-        dt = float(np.clip(t - self.t, 0.0, 0.25))
+        dt = float(np.clip(t - self.t, 0.0, 0.6))
         self.t = t
         if self.ok:
             self.v = max(0.0, self.v + a_expected * dt)

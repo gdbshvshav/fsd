@@ -76,7 +76,7 @@ class CameraLag:
             self.t = t
             self.delta = 0.0 if tau <= 1e-3 else self.delta
             return self.delta
-        dt = float(np.clip(t - self.t, 0.0, 0.2))
+        dt = float(np.clip(t - self.t, 0.0, 0.6))
         self.t = t
         # exact solution of the first-order lag for this step
         k = float(np.exp(-dt / tau))

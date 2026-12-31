@@ -20,7 +20,11 @@ with the vehicle model:
    "get back to the line" and "don't yank the wheel" automatically.
 3. Limits: never ask for more curvature than the tyres / sideways comfort allow at
    this speed, and never more than full lock.
-4. Weave guard: if the car starts to swing from side to side (lateral error crossing
+4. Slow PC: when the loop only runs a few times a second, every command is held for a
+   long time and acts on an old picture. The regulator is told the REAL delay (loop
+   period + game response), and one command may never swing the car more than a few degrees. (At 4 Hz the
+   old gains swung the car metres to each side on a straight road.)
+5. Weave guard: if the car starts to swing from side to side (lateral error crossing
    zero every 1-4 s with growing size) the corrections are softened until it settles.
 """
 from __future__ import annotations
@@ -161,6 +165,33 @@ class GainTable:
         return K
 
 
+    def slow_gains(self, v: float, period: float, delay: float, softness: float, e_max: float, psi_max: float,
+                   look: float) -> np.ndarray:
+        """For a loop that runs only a few times a second. State [e, psi, k]: k = the curvature
+        still being driven from the previous command. Each command starts acting `delay` seconds
+        late and is then held until the next one, and the regulator is solved for exactly that."""
+        vb = round(max(1.0, v) / 1.5) * 1.5
+        T = round(period / 0.02) * 0.02
+        r = min(T, delay)
+        lb = round(look)
+        key = ("slow", vb, round(T, 2), round(r, 3), round(softness, 1), round(e_max, 2), round(psi_max, 3), lb)
+        K = self.cache.get(key)
+        if K is not None:
+            return K
+        A = np.array([[1.0, vb * T, vb * vb * (r * T - r * r / 2)],
+                      [0.0, 1.0, vb * r],
+                      [0.0, 0.0, 0.0]])
+        B = np.array([[vb * vb * (T - r) ** 2 / 2], [vb * (T - r)], [1.0]])
+        k_max = 2.5 / max(vb * vb, 4.0)
+        c = np.array([[1.0, lb, 0.0]])                    # error `look` metres ahead
+        Q = c.T @ c / e_max ** 2 + np.diag([0.0, 1.0 / psi_max ** 2, 0.0])
+        K = dlqr(A, B, Q, np.array([[softness / k_max ** 2]]))
+        if len(self.cache) > 400:
+            self.cache.clear()
+        self.cache[key] = K
+        return K
+
+
 # ----------------------------------------------------------------------------- weave guard
 class WeaveGuard:
     """Notices side-to-side swinging and softens the steering until it stops."""
@@ -203,6 +234,7 @@ class LateralLQR:
         self.s_cmd = 0.0
         self.geom = PathGeom()
         self.debug: dict = {}
+        self.period = 0.0            # smoothed time between steering commands (s)
         self.ie = 0.0                # integral of lateral error (removes steady offsets in long bends)
 
     def reset(self) -> None:
@@ -217,8 +249,15 @@ class LateralLQR:
         v = max(0.0, v)
         tau = steer_time_constant(p)
         latency = p.get("control_latency_s", 0.05)
-        look = float(np.clip(p.get("steer_look_s", 0.35) * v, 3.0, 12.0)) if not turning else 2.0
-        g = path_geometry(path, v, tau + latency, look)
+        # how late a command acts: held for one loop period (half of it on average late), plus the
+        # game's own response to the controller
+        self.period = dt if self.period <= 0 else self.period + 0.2 * (dt - self.period)
+        hold = max(0.0, self.period - 1 / 60)
+        delay = latency + p.get("steer_response_s", 0.12) + 0.5 * hold
+        slow = max(0.0, self.period - 0.04)                         # 0 on a PC that keeps up
+        look = float(np.clip((p.get("steer_look_s", 0.35) + 1.5 * slow) * v, 3.0 + 12.0 * slow, 12.0)) \
+            if not turning else 2.0
+        g = path_geometry(path, v, tau + latency + 0.5 * hold, look)
         self.geom = g
         if not g.ok:
             self.s_cmd *= 0.9
@@ -231,9 +270,20 @@ class LateralLQR:
             soft *= 1.0 + (0.5 - conf) * 4.0
         e_max = 0.35 if not turning else 0.25
         psi_max = 0.06 if v > 15 else 0.12
-        K = self.table.gains(v, tau, max(1 / 120, min(dt, 0.05)), soft, e_max, psi_max, look)
-        z = np.array([g.e_look, g.psi, k_now - g.k_near])
+        dk = k_now - g.k_near
+        if self.period < 0.04 or turning:
+            K = self.table.gains(v, tau, max(1 / 120, min(dt, 0.05)), soft, e_max, psi_max, look)
+            z = np.array([g.e_look, g.psi, dk])
+        else:
+            K = self.table.slow_gains(v, self.period, latency + p.get("steer_response_s", 0.12), soft, e_max,
+                                      psi_max, look)
+            z = np.array([g.e, g.psi, dk])
         u_fb = float(-(K @ z)[0])
+        if not turning:
+            # one correction may turn the car ~5 deg before we see its effect, and never needs more than
+            # a gentle bend: lane keeping is small steering, full lock is for turns
+            cap = min(0.06, 0.09 / (max(v, 2.0) * max(delay + 0.5 * hold, 0.12)))
+            u_fb = float(np.clip(u_fb, -cap, cap))
         k_ff = g.k_prev * p.get("steer_ff_gain", 1.0)
         # integral action: a model that's a bit off (this car steers weaker, the camera leans)
         # would otherwise leave us a constant 20-40 cm off-centre in every long bend

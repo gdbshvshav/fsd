@@ -149,6 +149,10 @@ def from_lines(L: np.ndarray, R: np.ndarray, W: int, H: int, cal: Calibration,
         return None, "Camera is too low or too flat to see the road ahead; zoom out a little."
     xl_b, xr_b = L[0] * yb + L[1], R[0] * yb + R[1]
     xl_t, xr_t = L[0] * yt + L[1], R[0] * yt + R[1]
+    # only the lane's WIDTH at each row matters. Where the lane sits left/right depends on how the car
+    # happened to stand in it; the car itself is always mid-screen (see Geometry.build)
+    hb, ht = (xr_b - xl_b) / 2, (xr_t - xl_t) / 2
+    xl_b, xr_b, xl_t, xr_t = W / 2 - hb, W / 2 + hb, W / 2 - ht, W / 2 + ht
     fields = {
         "width": int(W), "height": int(H),
         "src_quad": [[float(xl_b / W), float(yb / H)], [float(xr_b / W), float(yb / H)],

@@ -33,6 +33,14 @@ class Geometry:
               depth_m: float = 60.0) -> "Geometry":
         """BEV covers `lateral_m` across (centred) and `depth_m` ahead of the trapezoid bottom."""
         q = np.array(cal.quad_px(W, H), dtype=np.float32)
+        # The chase camera sits straight behind the car, so the car's own centre line is ALWAYS the
+        # middle of the screen. The calibration quad comes from the lane's lines: if the car wasn't
+        # dead centre and dead straight when it was measured, the quad is shifted / tilted, and using
+        # it as is made "half a metre off" look like "centred". Keep its horizon, width and distances;
+        # put it back on the middle of the screen.
+        for i, j in ((0, 1), (3, 2)):
+            half = (q[j, 0] - q[i, 0]) / 2
+            q[i, 0], q[j, 0] = W / 2 - half, W / 2 + half
         mpx = lateral_m / bev_w
         bev_h = int(round(depth_m / mpx))
         cx = bev_w / 2

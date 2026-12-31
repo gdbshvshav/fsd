@@ -103,6 +103,7 @@ SPEC: dict[str, Spec] = {
     "cam_lag_learn": Spec(1.0, 0.0, 1.0, "1 = learn how much the game camera lags the car while driving"),
     "steer_ki": Spec(1.0, 0.0, 2.0, "Steering integral: removes a constant off-centre in long bends"),
     "control_latency_s": Spec(0.05, 0.0, 0.25, "Delay from screen to keys (s); the steering looks this far ahead"),
+    "steer_response_s": Spec(0.12, 0.0, 0.4, "How long the game takes to react to steering (s)"),
     "max_lat_accel": Spec(7.0, 3.0, 12.0, "Most sideways acceleration steering may ask for (m/s^2)"),
     "comfort_accel": Spec(3.0, 1.0, 6.0, "Normal acceleration (m/s^2)"),
     "jerk_limit": Spec(4.0, 1.0, 15.0, "How fast acceleration may change (m/s^3) - lower = smoother"),

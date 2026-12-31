@@ -123,7 +123,7 @@ class YawFusion:
             if agree:
                 est = 0.8 * est + 0.2 * image_yaw
         # light smoothing (keeps the 60 Hz output from stepping with every key pulse)
-        dt = 0.016 if self._last_t is None else float(np.clip(t - self._last_t, 0.0, 0.2))
+        dt = 0.016 if self._last_t is None else float(np.clip(t - self._last_t, 0.0, 0.6))
         self._last_t = t
         k = min(1.0, dt / 0.06)
         self.yaw += (est - self.yaw) * k

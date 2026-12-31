@@ -68,7 +68,7 @@ class LaneFilter:
         if self.t is None:
             self.t = t
             return
-        dt = float(np.clip(t - self.t, 0.0, 0.25))
+        dt = float(np.clip(t - self.t, 0.0, 0.6))
         self.t = t
         if not self.ok or dt <= 0:
             return
