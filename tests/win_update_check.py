@@ -43,6 +43,7 @@ git(dev, "add", "-A"), git(dev, "commit", "-qm", "old"), git(dev, "push", "-q", 
 home = tmp / "home"
 app = home / "Desktop" / "my stuff" / "fsd-main (1)"     # the launcher has to find it here
 app.parent.mkdir(parents=True), (home / "Local").mkdir()
+(home / "AppData/Roaming/Microsoft/Windows/Start Menu/Programs").mkdir(parents=True)
 git(tmp, "clone", "-q", "origin.git", str(app))
 
 for f in ("start.bat", "make_shortcut.ps1"):
@@ -79,7 +80,7 @@ assert ran == ["v1 --hello", "v2 --hello"], ran
 
 ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\ERLC FSD.lnk');"
       "$s.TargetPath;$s.WorkingDirectory;$s.IconLocation")
-target, work, icon = subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True, capture_output=True,
+target, work, icon = subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True, env=env, capture_output=True,
                                     text=True).stdout.strip().splitlines()
 print(target, work, icon, sep="\n")
 assert os.path.samefile(target, app / "start.bat") and os.path.samefile(work, app)

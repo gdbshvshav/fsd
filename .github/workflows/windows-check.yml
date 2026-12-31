@@ -23,6 +23,7 @@ jobs:
       - name: Unit tests + real ER:LC screenshot tests
         run: python -m pytest -q tests
       - name: Dashboard stays on top of a focused fullscreen window
+        if: ${{ !cancelled() }}
         run: python tests/win_ontop_check.py
       - if: always()
         run: if (Test-Path data/logs/errors.log) { Get-Content data/logs/errors.log }
