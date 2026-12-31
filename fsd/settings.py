@@ -112,8 +112,8 @@ class Settings:
     # pedals), otherwise W/A/S/D. "controller" / "keyboard" to force one.
     input_mode: str = "auto"
     cal_version: int = 0            # bumped when a saved camera calibration must be reset once"
-    ui_monitor: int = 1             # dashboard fills this monitor if you have 2 screens
-    ui_overlay: bool = False        # True = always use the small floating window, even with 2 screens
+    ui_fullscreen: bool = False     # True = fill the second screen (F in the FSD window switches)
+    ui_monitor: int = 1             # which screen full screen mode fills
     ui_on_top: bool = True          # stay above Roblox
     # keep the FSD window out of screen capture so FSD (and screenshots) see the game under it.
     # Set false if you want the FSD window in your own screenshots / recordings.

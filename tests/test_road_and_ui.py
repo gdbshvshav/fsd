@@ -114,3 +114,40 @@ def test_dashboard_hud_and_minimap_render():
         d.draw(1 / 60)
     assert d.screen.get_at((d.W // 2, 20))[:3] != (0, 0, 0)
     pygame.quit()
+
+
+def test_opens_as_a_window_and_f_switches_full_screen(monkeypatch):
+    os.environ["SDL_VIDEODRIVER"] = "dummy"
+    from types import SimpleNamespace as NS
+
+    import pygame
+
+    from fsd.settings import Settings
+    from fsd.ui import dashboard
+
+    monkeypatch.setattr(Settings, "save", lambda self: None)
+    pygame.init()
+    monkeypatch.setattr(pygame.display, "get_desktop_sizes", lambda: [(1920, 1080), (1280, 1024)])
+    said, seen, closed = [], [], []
+    app = NS(settings=Settings(), ui_visible=True, prompt_open=False, restart_wanted=False,
+             learner=NS(say=said.append), shutdown=lambda: closed.append(1))
+    keys = [pygame.K_f, pygame.K_f, pygame.K_EQUALS, pygame.K_MINUS, None]
+
+    def draw(self, dt):
+        if self.reopen:
+            return
+        seen.append((self.W, self.H))
+        k = keys.pop(0)
+        pygame.event.post(pygame.event.Event(pygame.QUIT) if k is None else
+                          pygame.event.Event(pygame.KEYDOWN, key=k, mod=0, unicode=""))
+
+    monkeypatch.setattr(dashboard.Dashboard, "draw", draw)
+    dashboard.run_dashboard(app)
+    assert seen[:3] == [(800, 450), (1280, 1024), (800, 450)]     # window, full screen, window again
+    assert seen[3][0] > 800 and seen[4][0] < seen[3][0]
+    assert closed == [1]                                          # switching never shuts FSD down
+
+    monkeypatch.setattr(pygame.display, "get_desktop_sizes", lambda: [(1920, 1080)])
+    keys[:] = [pygame.K_f, None]
+    dashboard.run_dashboard(app)
+    assert "second monitor" in said[-1] and seen[-1][0] < 1000

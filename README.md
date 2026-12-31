@@ -40,7 +40,7 @@ so change those on GitHub.
 
 ## Driving
 
-1. Double-click the **ERLC FSD** icon on your desktop (`start.bat` makes it the first time you run it). The dashboard opens on your second monitor, or as a window.
+1. Double-click the **ERLC FSD** icon on your desktop (`start.bat` makes it the first time you run it). FSD opens as a small window on top of Roblox: drag it to move it.
 2. In ER:LC, use the **default chase camera** behind the car.
 3. **Calibrate once:** drive slowly in the middle of a straight, marked lane and press **F4**. If it says it couldn't see the lines, use `tools.bat` → 2 and click them yourself.
 4. Click into Roblox and press **F1**.
@@ -56,6 +56,8 @@ so change those on GitHub.
 | **F5** | Check GitHub for an update and install it now (in Roblox or the FSD window) |
 | **F6** | Undo the last learned fix |
 | **F7** | Open the "What went wrong?" box |
+| **F** (on the dashboard) | Full screen on your second monitor / back to a window |
+| **+ / -** (on the dashboard) | Bigger / smaller window |
 | **C** (on the dashboard) | Show / hide the camera debug view |
 | **M** (on the dashboard) | Show / hide the mini map (bottom right) |
 | **V** (on the dashboard) | Switch camera view / 3D road view |

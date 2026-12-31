@@ -62,6 +62,15 @@ class Ease:
         return self.v
 
 
+def run_dashboard(app) -> None:
+    """Show the FSD window until it's closed; reopens it when you change its size or go full screen."""
+    while True:
+        d = Dashboard(app, app.settings.ui_monitor, not app.settings.ui_fullscreen)
+        d.run()
+        if not d.reopen:
+            return
+
+
 class Dashboard:
     W, H = 1280, 720
 
@@ -74,8 +83,10 @@ class Dashboard:
             sizes = pygame.display.get_desktop_sizes()
         except Exception:  # noqa: BLE001
             sizes = [(1920, 1080)]
-        # Two screens: fill the second one. One screen: small floating window
-        # in the top-right corner that stays above Roblox (drag it to move).
+        self.screens = len(sizes)
+        self.reopen = False
+        # Small floating window that stays above Roblox (drag it to move, +/- to resize).
+        # Full screen (F) fills the second screen, if there is one.
         self.compact = overlay or not (0 < monitor < len(sizes))
         if self.compact:
             self.W, self.H = int(st.ui_size[0]), int(st.ui_size[1])
@@ -240,7 +251,7 @@ class Dashboard:
     def run(self) -> None:
         dt = 1 / 60
         running = True
-        while running and not self.app.restart_wanted:
+        while running and not self.app.restart_wanted and not self.reopen:
             for ev in pygame.event.get():
                 if ev.type == pygame.QUIT:
                     running = False
@@ -266,6 +277,10 @@ class Dashboard:
                 self.screen.fill(BG)
             pygame.display.flip()
             dt = self.clock.tick(self.ui_fps) / 1000.0
+        if self.reopen and running and not self.app.restart_wanted:
+            pygame.quit()
+            return
+        self.reopen = False
         self.app.shutdown()
         pygame.quit()
 
@@ -291,6 +306,12 @@ class Dashboard:
         if ev.key == pygame.K_h and hasattr(self.app, "run_health"):
             import threading
             threading.Thread(target=self.app.run_health, daemon=True).start()
+        if ev.key == pygame.K_f:
+            self._toggle_fullscreen()
+        if ev.key in (pygame.K_EQUALS, pygame.K_PLUS, pygame.K_KP_PLUS):
+            self._resize(1.15)
+        if ev.key in (pygame.K_MINUS, pygame.K_KP_MINUS):
+            self._resize(1 / 1.15)
         if ev.key == pygame.K_F5:
             import threading
             threading.Thread(target=self.app.updater.update_now, daemon=True).start()
@@ -302,6 +323,25 @@ class Dashboard:
         if ev.key == pygame.K_ESCAPE and (ev.mod & pygame.KMOD_SHIFT):
             return False
         return True
+
+    def _toggle_fullscreen(self) -> None:
+        st = self.app.settings
+        if self.compact and not 0 < st.ui_monitor < self.screens:
+            self.app.learner.say("Full screen needs a second monitor.")
+            return
+        st.ui_fullscreen = self.compact
+        st.save()
+        self.reopen = True
+
+    def _resize(self, k: float) -> None:
+        """Bigger / smaller floating window; keeps its 16:9 shape."""
+        if not self.compact:
+            return
+        w = int(max(480, min(1600, self.W * k)))
+        if w != self.W:
+            self.app.settings.ui_size = [w, w * 9 // 16]
+            self.app.settings.save()
+            self.reopen = True
 
     # ---------------- drawing ----------------
     def draw(self, dt: float) -> None:
@@ -756,8 +796,8 @@ class Dashboard:
                 f"{st.get('ocr', '')}")
         self._text(self.f_small, foot[:(60 if self.compact else 90)], (90, 94, 104),
                    (int(self.W * 0.01), self.H - self.line_h - 2))
-        keys = ("F1 FSD · Q/E turn · F8 dev view · F10 report · F9 hide · drag to move" if self.compact else
-                "F1 FSD · Q/E turn · F2 train rec · F3 camera · F4 calibrate · F6 undo fix · F7 note · F9 hide · C cam")
+        keys = ("F1 FSD · Q/E turn · F8 dev view · F10 report · F9 hide · F full screen · +/- size" if self.compact else
+                "F1 FSD · Q/E turn · F2 train rec · F3 camera · F4 calibrate · F6 undo fix · F7 note · F9 hide · F window")
         self._text(self.f_small, keys, (90, 94, 104), (int(self.W * 0.01), self.H - 2 * self.line_h - 4))
 
     def _draw_camera(self, img) -> None:

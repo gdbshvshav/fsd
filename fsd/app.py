@@ -638,9 +638,9 @@ def main() -> None:
         except KeyboardInterrupt:
             app.shutdown()
         return
-    from .ui.dashboard import Dashboard
+    from .ui.dashboard import run_dashboard
     try:
-        Dashboard(app, app.settings.ui_monitor, app.settings.ui_overlay).run()
+        run_dashboard(app)
     except Exception:  # noqa: BLE001
         print("FSD crashed:", log_error("dashboard"))
         app.shutdown()
