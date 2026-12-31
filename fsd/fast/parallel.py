@@ -38,37 +38,53 @@ from ..perception.tracking import EgoMotion, EmergencyDetector, Tracker
 from ..settings import Settings
 from ..perception.visual_odometry import VisualOdometry, hidden_from_box
 from ..world import Lanes, LaneLine, Obj, World
-from .pipeline import Rate
+from .pipeline import Background, Rate
 
 SLOTS = 6
 
 
 # ---------------------------------------------------------------------- shared frames
-class FrameRing:
-    """A few frame slots in shared memory: work (~960 px) and fine (~1920 px) pictures."""
+def _nbytes(shape) -> int:
+    return int(np.prod(shape)) if shape else 1
 
-    def __init__(self, work_shape: tuple, fine_shape: tuple | None, create: bool = True, names=None):
-        self.work_shape, self.fine_shape = tuple(work_shape), tuple(fine_shape) if fine_shape else None
-        wb = int(np.prod(self.work_shape))
-        fb = int(np.prod(self.fine_shape)) if self.fine_shape else 1
+
+class FrameRing:
+    """A few frame slots in shared memory: work (~960 px) and fine (~1920 px) pictures.
+
+    The slots are sized in BYTES, with room to spare, and every job says what shape its picture
+    has. So the Roblox window can change size while driving without restarting anything."""
+
+    def __init__(self, work_bytes: int, fine_bytes: int, create: bool = True, names=None):
+        self.work_bytes, self.fine_bytes = int(work_bytes), int(fine_bytes)
         if create:
-            self.shm_w = shared_memory.SharedMemory(create=True, size=wb * SLOTS)
-            self.shm_f = shared_memory.SharedMemory(create=True, size=fb * SLOTS)
+            self.shm_w = shared_memory.SharedMemory(create=True, size=self.work_bytes * SLOTS)
+            self.shm_f = shared_memory.SharedMemory(create=True, size=self.fine_bytes * SLOTS)
         else:
             self.shm_w = shared_memory.SharedMemory(name=names[0])
             self.shm_f = shared_memory.SharedMemory(name=names[1])
-        self.work = np.ndarray((SLOTS,) + self.work_shape, np.uint8, buffer=self.shm_w.buf)
-        self.fine = np.ndarray((SLOTS,) + self.fine_shape, np.uint8, buffer=self.shm_f.buf) if self.fine_shape else None
         self.created = create
 
     @property
-    def names(self) -> tuple[str, str]:
-        return self.shm_w.name, self.shm_f.name
+    def spec(self) -> tuple:
+        return self.work_bytes, self.fine_bytes, (self.shm_w.name, self.shm_f.name)
+
+    @classmethod
+    def attach(cls, spec: tuple) -> "FrameRing":
+        return cls(spec[0], spec[1], create=False, names=spec[2])
+
+    def fits(self, work_shape, fine_shape) -> bool:
+        return _nbytes(work_shape) <= self.work_bytes and (not fine_shape or _nbytes(fine_shape) <= self.fine_bytes)
+
+    def work_view(self, slot: int, shape) -> np.ndarray:
+        return np.ndarray(shape, np.uint8, buffer=self.shm_w.buf, offset=slot * self.work_bytes)
+
+    def fine_view(self, slot: int, shape) -> np.ndarray:
+        return np.ndarray(shape, np.uint8, buffer=self.shm_f.buf, offset=slot * self.fine_bytes)
 
     def put(self, slot: int, work: np.ndarray, fine: np.ndarray | None) -> None:
-        self.work[slot][...] = work
-        if self.fine is not None and fine is not None and fine.shape == self.fine_shape:
-            self.fine[slot][...] = fine
+        self.work_view(slot, work.shape)[...] = work
+        if fine is not None:
+            self.fine_view(slot, fine.shape)[...] = fine
 
     def close(self) -> None:
         for s in (self.shm_w, self.shm_f):
@@ -84,10 +100,12 @@ class FrameRing:
 def _worker_main(role: str, settings: Settings, ring_spec: tuple, jobs: mp.Queue, out: mp.Queue) -> None:
     """Runs in its own process. role: 'lanes' or 'objects'."""
     try:
+        from ..winput import boost_process
+        boosted = boost_process()                  # Windows: don't slow us down behind the game
         cv2.setNumThreads(1)                       # one core each; we have several processes
         from .pipeline import FastPerception
         per = FastPerception(settings, use_detector=False, use_ocr=False, live=False)
-        ring = FrameRing(ring_spec[0], ring_spec[1], create=False, names=ring_spec[2])
+        ring = FrameRing.attach(ring_spec)
         ego_mask = None
         while True:
             job = jobs.get()
@@ -103,19 +121,32 @@ def _worker_main(role: str, settings: Settings, ring_spec: tuple, jobs: mp.Queue
                 ego_mask = np.unpackbits(job[1])[:int(np.prod(job[2]))].reshape(job[2]) * 255 \
                     if job[1] is not None else None
                 continue
-            _, slot, seq, t, p, extra = job
-            work = np.array(ring.work[slot])       # private copy: the slot may be reused
-            fine = np.array(ring.fine[slot]) if ring.fine is not None else None
-            if role == "lanes":
+            if kind == "ring":                     # bigger pictures than ever before: new memory
+                ring.close()
+                ring = FrameRing.attach(job[1])
+                continue
+            _, slot, seq, t, p, extra, work_shape, fine_shape = job
+            wall0, cpu0 = time.perf_counter(), time.process_time()
+            try:
+                work = np.array(ring.work_view(slot, work_shape))      # private copy: the slot may be reused
+                H, W = work.shape[:2]
+                if per.geo is None or (per.geo.W, per.geo.H) != (W, H):
+                    per._setup(W, H)               # first picture / the window changed size (resets the ego box)
                 if extra.get("ego_box") is not None:
                     per.ego_box = tuple(extra["ego_box"])
-                r = per.lanes_job(work, p, t, ego_mask, extra.get("ego_rear"))
-            else:
-                if extra.get("ego_box") is not None:
-                    per.ego_box = tuple(extra["ego_box"])
-                r = per.objects_job(work, fine, t, extra.get("do_ego", False))
+                if role == "lanes":
+                    r = per.lanes_job(work, p, t, ego_mask, extra.get("ego_rear"))
+                else:
+                    fine = np.array(ring.fine_view(slot, fine_shape)) if fine_shape else None
+                    r = per.objects_job(work, fine, t, extra.get("do_ego", False))
+            except Exception as e:  # noqa: BLE001 - one bad frame must not end this worker
+                r = {"failed": f"{type(e).__name__}: {e}"}
             r["seq"] = seq
             r["role"] = role
+            r["frame_shape"] = tuple(work_shape[:2])
+            r["wall_ms"] = (time.perf_counter() - wall0) * 1000
+            r["cpu_ms"] = (time.process_time() - cpu0) * 1000
+            r["boosted"] = boosted
             out.put(r)
     except Exception as e:  # noqa: BLE001
         try:
@@ -166,7 +197,7 @@ class _Screen:
 
 class _Masks:
     def __init__(self, paint):
-        self.paint = paint
+        self.paint = paint                      # never changed afterwards: safe to share with the dashboard
         self.wide = np.zeros_like(paint)
 
 
@@ -179,12 +210,13 @@ class _EgoView:
         self.bbox = None
 
     def paste(self, target_mask: np.ndarray, sx: float, sy: float) -> None:
-        if self.mask is None or self.region is None:
+        mask, region = self.mask, self.region       # the control thread may reset them meanwhile
+        if mask is None or region is None:
             return
-        x1, y1, x2, y2 = self.region
+        x1, y1, x2, y2 = region
         a, b = int(x1 * sx), int(y1 * sy)
         w, h = max(1, int((x2 - x1) * sx)), max(1, int((y2 - y1) * sy))
-        m = cv2.resize(self.mask, (w, h), interpolation=cv2.INTER_LINEAR)
+        m = cv2.resize(mask, (w, h), interpolation=cv2.INTER_LINEAR)
         H, W = target_mask.shape[:2]
         a2, b2 = min(W, a + w), min(H, b + h)
         if a2 <= max(0, a) or b2 <= max(0, b):
@@ -210,7 +242,11 @@ class ParallelPerception:
         self.n_lanes = lane_workers if lane_workers else (2 if cores >= 4 else 1)
         self.ego_period = ego_period_s
         self.objects_period = objects_period_s
+        if use_ocr:
+            _calm_onnx()
         self.ocr = OcrWorker(self.cal, on_calibrated).start() if use_ocr else None
+        self._bg_signs = Background(self._sign_job, "speed-signs", 0.35) if use_ocr else None
+        self._ocr_until = self._ocr_next = 0.0
         self.geo: Geometry | None = None
         self.signals: SignalTracker | None = None
         self.motion: EgoMotion | None = None
@@ -232,6 +268,11 @@ class ParallelPerception:
         self.vo = VisualOdometry()
         self.frame_id = 0
         self.ring: FrameRing | None = None
+        self._old_rings: list[FrameRing] = []
+        self._shown_seq = -1
+        self.worker_cpu: dict[str, float] = {}      # CPU ms per job: far below the wall ms = starved
+        self.worker_boost = ""
+        self.size_changes = 0
         self.procs: list[mp.Process] = []
         self.lane_q: list[mp.Queue] = []
         self.obj_q: mp.Queue | None = None
@@ -253,8 +294,8 @@ class ParallelPerception:
     # ------------------------------------------------------------------ processes
     def _start(self, work: np.ndarray, fine: np.ndarray | None) -> None:
         ctx = mp.get_context("spawn")
-        self.ring = FrameRing(work.shape, fine.shape if fine is not None else None)
-        spec = (self.ring.work_shape, self.ring.fine_shape, self.ring.names)
+        self.ring = self._new_ring(work, fine)
+        spec = self.ring.spec
         self.out_q = ctx.Queue()
         for _ in range(self.n_lanes):
             q = ctx.Queue()
@@ -269,6 +310,24 @@ class ParallelPerception:
                          name="fsd-objects", daemon=True)
         pr.start()
         self.procs.append(pr)
+
+    @staticmethod
+    def _new_ring(work: np.ndarray, fine: np.ndarray | None) -> FrameRing:
+        # room for any normal window shape, so a size change hardly ever needs new memory
+        return FrameRing(max(1000 * 760 * 3, int(1.3 * work.nbytes)),
+                         max(1960 * 1300 * 3, int(1.3 * fine.nbytes) if fine is not None else 1))
+
+    def _resized(self) -> None:
+        """The Roblox window changed size: everything measured in the old picture's pixels is void."""
+        self.size_changes += 1
+        self.lane_res = self.obj_res = None
+        self.last_screen = _Screen()
+        self.ego_shape.reset()
+        self.vo = VisualOdometry()
+        self.tracker = Tracker()
+        self.emerg = EmergencyDetector()
+        for q in self.lane_q:
+            q.put(("ego_mask", None))
 
     def _setup(self, W: int, H: int) -> None:
         self.geo = Geometry.build(self.cal, W, H)
@@ -299,11 +358,20 @@ class ParallelPerception:
                 self.error = f"{r['role']} worker: {r['error']}"
                 self.messages.append(self.error)
                 continue
+            if r.get("failed"):
+                self.error = f"{r['role']} worker: {r['failed']}"
+            else:
+                self.worker_cpu[r["role"]] = 0.9 * self.worker_cpu.get(r["role"], r["cpu_ms"]) + 0.1 * r["cpu_ms"]
+                self.worker_boost = r["boosted"]
+            # a failed job, or a picture from before the window changed size: only free the worker
+            stale = bool(r.get("failed")) or (self.geo is not None and r["frame_shape"] != (self.geo.H, self.geo.W))
             if r["role"] == "lanes":
                 # a worker finished: it's free again
                 for i in range(len(self.busy_lane)):
                     if self.busy_lane[i] == r["seq"]:
                         self.busy_lane[i] = False
+                if stale:
+                    continue
                 if self.lane_res is None or r["seq"] > self.lane_res["seq"]:
                     self.lane_res = r
                     self.lane_rate.tick()
@@ -312,6 +380,8 @@ class ParallelPerception:
                     self._apply_cal(r["cal"], r.get("cal_msg", ""))
             else:
                 self.busy_obj = False
+                if stale:
+                    continue
                 self.obj_res = r
                 self.obj_rate.tick()
                 if r.get("ego") is not None:
@@ -371,9 +441,17 @@ class ParallelPerception:
 
     # ------------------------------------------------------------------ jobs out
     def _submit(self, work, fine, p, t) -> None:
+        want_obj = not self.busy_obj and t - self._last_obj_submit >= self.objects_period
+        if not want_obj and all(b is not False for b in self.busy_lane):
+            return                                  # nobody free: don't copy a frame no one will read
+        if not self.ring.fits(work.shape, fine.shape if fine is not None else None):
+            self._old_rings.append(self.ring)       # workers may still be reading it: freed on close
+            self.ring = self._new_ring(work, fine)
+            for q in self.lane_q + [self.obj_q]:
+                q.put(("ring", self.ring.spec))
         self.slot = (self.slot + 1) % SLOTS
         self.seq += 1
-        want_obj = not self.busy_obj and t - self._last_obj_submit >= self.objects_period
+        shapes = (work.shape, fine.shape if fine is not None and want_obj else None)
         # the sharp picture is only needed by the light/sign worker: copy it only then
         self.ring.put(self.slot, work, fine if want_obj else None)
         rear = (self.ego_shape.bbox[3] / work.shape[0]) if self.ego_shape.bbox else None
@@ -382,7 +460,7 @@ class ParallelPerception:
             i = (self.next_lane + k) % self.n_lanes
             if self.busy_lane[i] is False:
                 self.busy_lane[i] = self.seq
-                self.lane_q[i].put(("job", self.slot, self.seq, t, p, {"ego_rear": rear, "ego_box": self.ego_box}))
+                self.lane_q[i].put(("job", self.slot, self.seq, t, p, {"ego_rear": rear, "ego_box": self.ego_box}) + shapes)
                 self.next_lane = (i + 1) % self.n_lanes
                 break
         if want_obj:
@@ -391,7 +469,7 @@ class ParallelPerception:
                 self._last_ego_submit = t
             self._last_obj_submit = t
             self.busy_obj = True
-            self.obj_q.put(("job", self.slot, self.seq, t, p, {"do_ego": do_ego, "ego_box": self.ego_box}))
+            self.obj_q.put(("job", self.slot, self.seq, t, p, {"do_ego": do_ego, "ego_box": self.ego_box}) + shapes)
 
     # ------------------------------------------------------------------ main
     def process(self, frame: np.ndarray, p: dict, t: float | None = None, fine: np.ndarray | None = None) -> World:
@@ -399,6 +477,8 @@ class ParallelPerception:
         t_start = time.perf_counter()
         H, W = frame.shape[:2]
         if self.geo is None or self.geo.W != W or self.geo.H != H:
+            if self.geo is not None:
+                self._resized()
             self._setup(W, H)
             if self.ring is None:
                 self._start(frame, fine)
@@ -411,14 +491,11 @@ class ParallelPerception:
         # ---- speed first (needed to move the lane result forward to now) ----
         src = fine if fine is not None else frame
         if self.ocr is not None:
-            crops = []
-            if t - self._last_sign_submit > 0.35:
+            if t - self._last_sign_submit > 0.35:   # signs: own thread, the driving loop never waits
                 self._last_sign_submit = t
-                k = src.shape[1] / W
-                crops = [c for b, c in find_speed_sign_crops(src, geo.horizon_y * k)
-                         if (b[0] + b[2]) / 2 > src.shape[1] * 0.5]
-            self.ocr.submit(src, crops)
+                self._bg_signs.submit(src, geo.horizon_y * src.shape[1] / W)
             self.ocr.fast_read(src)
+            self._feed_ocr(src, t)
             w.speed_kph = self.ocr.speed_kph
             w.speed_valid = self.ocr.speed_valid
             w.speed_unit = self.ocr.unit
@@ -450,12 +527,15 @@ class ParallelPerception:
             for o in lr["obstacles"]:
                 o2 = Obj(o.kind, o.box, o.score, x=o.x - d, y=o.y, extra=dict(o.extra))
                 free.append(o2)
-            # what the dashboard shows
-            self.last_screen.chains_screen = [(c[0].astype(np.int32), c[1], c[2]) for c in lr["chains"]]
-            if lr.get("paint") is not None:
-                hh, ww = lr["shape"]
-                paint = np.unpackbits(lr["paint"])[:hh * ww].reshape(hh, ww) * 255
-                self.last_screen.masks = _Masks(paint.astype(np.uint8))
+            # what the dashboard shows: a new object per lane result, swapped in one go
+            if lr["seq"] != self._shown_seq:
+                self._shown_seq = lr["seq"]
+                scr = _Screen()
+                scr.chains_screen = [(c[0].astype(np.int32), c[1], c[2]) for c in lr["chains"]]
+                if lr.get("paint") is not None:
+                    hh, ww = lr["shape"]
+                    scr.masks = _Masks(np.unpackbits(lr["paint"])[:hh * ww].reshape(hh, ww) * np.uint8(255))
+                self.last_screen = scr
         else:
             w.lanes = Lanes()
 
@@ -510,7 +590,30 @@ class ParallelPerception:
         self.last_objects = w.objects
         return w
 
+    def _sign_job(self, src: np.ndarray, horizon_y: float) -> None:
+        crops = [c for b, c in find_speed_sign_crops(src, horizon_y) if (b[0] + b[2]) / 2 > src.shape[1] * 0.5]
+        if crops:
+            with self.ocr._lock:
+                self.ocr._signs = crops[:3]
+
+    def _feed_ocr(self, src: np.ndarray, t: float) -> None:
+        """The digit reader reads the speed every frame. While it does, the slow OCR (a neural net
+        on the CPU, up to 12x a second) only double-checks it once a second."""
+        o = self.ocr
+        reading = o.digits.known >= 10 and time.perf_counter() - o.speed_time < 0.4
+        if reading and t >= self._ocr_until:
+            if t < self._ocr_next:
+                o.submit(None)
+                return
+            self._ocr_until, self._ocr_next = t + 0.12, t + 1.0
+        o.submit(src)
+
     # ------------------------------------------------------------------ misc (dashboard / app)
+    @property
+    def lanes(self):
+        """The lane finder lives in the worker processes; only its results are here."""
+        return None
+
     @property
     def screen(self):
         return self.last_screen
@@ -525,6 +628,10 @@ class ParallelPerception:
             "lights_fps": self.obj_rate.value,
             "night_gain": (self.lane_res or {}).get("night_gain", 1.0),
             "vision_ms": self.lane_ms,
+            "vision_cpu_ms": self.worker_cpu.get("lanes", 0.0),
+            "objects_cpu_ms": self.worker_cpu.get("objects", 0.0),
+            "worker_boost": self.worker_boost,
+            "size_changes": self.size_changes,
             "main_ms": self.ms,
             "lag_ms": self.lag_ms,
             "ocr": self.ocr.status if self.ocr else "off",
@@ -538,6 +645,7 @@ class ParallelPerception:
     def close(self) -> None:
         if self.ocr:
             self.ocr.stop()
+            self._bg_signs.stop()
         for q in self.lane_q + ([self.obj_q] if self.obj_q else []):
             try:
                 q.put(None)
@@ -547,8 +655,31 @@ class ParallelPerception:
             pr.join(timeout=1.0)
             if pr.is_alive():
                 pr.terminate()
-        if self.ring is not None:
-            self.ring.close()
+        for ring in self._old_rings + ([self.ring] if self.ring is not None else []):
+            ring.close()
+
+
+def _calm_onnx() -> None:
+    """The OCR's neural nets run in this process. By default ONNX Runtime gives each of them a
+    thread on EVERY core and keeps those threads spinning between runs - cores the lane workers
+    and the game need. One quiet thread is enough for a tiny speedometer crop."""
+    try:
+        import onnxruntime as ort
+        if getattr(ort.InferenceSession, "_fsd_calm", False):
+            return
+
+        class CalmSession(ort.InferenceSession):
+            _fsd_calm = True
+
+            def __init__(self, path_or_bytes, sess_options=None, *a, **k):
+                so = sess_options if sess_options is not None else ort.SessionOptions()
+                so.intra_op_num_threads = so.inter_op_num_threads = 1
+                so.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                super().__init__(path_or_bytes, so, *a, **k)
+
+        ort.InferenceSession = CalmSession
+    except Exception:  # noqa: BLE001 - no onnxruntime: nothing to calm down
+        pass
 
 
 def make_perception(settings: Settings, on_calibrated=None, use_detector: bool = False, log=print):

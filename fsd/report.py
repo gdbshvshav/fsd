@@ -82,13 +82,35 @@ def telemetry_row(now, w, plan, steer, pedal, actuator, driver=None) -> dict:
     return {k: _num(v) for k, v in r.items()}
 
 
+class _PerView:
+    """What the developer view draws from `perception`, frozen at one moment."""
+
+    def __init__(self, per):
+        self.geo, self.cal = getattr(per, "geo", None), getattr(per, "cal", None)
+        self.last_screen = getattr(per, "last_screen", None)
+        self.ego_box, self.ego_home = getattr(per, "ego_box", None), getattr(per, "ego_home", None)
+
+
+def perf_line(p: dict) -> str:
+    """One line that says where the time of a control step goes."""
+    ms = p.get("stages_ms", {})
+    order = ("wait", "prep", "process", "driver", "planner", "rest", "total")
+    return ("timing ms: " + " ".join(f"{k} {ms.get(k, 0):.1f}" for k in order)
+            + f" | capture age {ms.get('capture_age', 0):.1f} | control cpu {ms.get('cpu', 0):.1f}"
+            + f" | lanes worker {p.get('vision_ms', 0):.0f} (cpu {p.get('vision_cpu_ms', 0):.0f})"
+            + f" | capture {p.get('capture', '?')} {p.get('capture_fps', 0):.0f} fps {p.get('capture_size', '')}"
+            + f" | dashboard {p.get('ui_fps', 0):.0f} fps {p.get('ui_draw_ms', 0):.0f} ms"
+            + f" | cpus {p.get('cpus')} | boost: {p.get('boost', '?')}; workers: {p.get('worker_boost') or '?'}")
+
+
 class Reporter:
     """Keeps the last ~30 s of telemetry and a picture a second, writes report zips."""
 
     def __init__(self, app):
         self.app = app
         self.rows: deque = deque(maxlen=60 * 30)
-        self.shots: deque = deque(maxlen=12)        # (t, raw_jpg, dev_jpg)
+        # (t, work picture, world, plan, perception view, info): drawn only when a report is made
+        self.shots: deque = deque(maxlen=12)
         self._last_shot = 0.0
         self._busy = threading.Lock()
         self.last_path: Path | None = None
@@ -105,17 +127,21 @@ class Reporter:
             self._last_shot = now
             work = getattr(self.app, "_last_work", None)
             if work is not None:
-                threading.Thread(target=self._shot, args=(now, work.copy(), w, plan), daemon=True).start()
+                # only keep references (each frame has its own arrays): drawing a developer picture
+                # every second took time from the driving loop, for pictures mostly never used
+                try:
+                    self.shots.append((now, work, w, plan, _PerView(self.app.perception), self.info()))
+                except Exception:  # noqa: BLE001
+                    pass
 
-    def _shot(self, now, work, w, plan) -> None:
-        try:
-            raw = cv2.imencode(".jpg", cv2.resize(work, (640, int(work.shape[0] * 640 / work.shape[1]))),
-                               [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
-            dev = self.dev_image(work, w, plan, width=960)
-            devj = cv2.imencode(".jpg", dev, [cv2.IMWRITE_JPEG_QUALITY, 75])[1].tobytes()
-            self.shots.append((now, raw, devj))
-        except Exception:  # noqa: BLE001
-            pass
+    @staticmethod
+    def _shot_jpgs(shot) -> tuple[bytes, bytes]:
+        from .ui.devview import render
+        _, work, w, plan, per, info = shot
+        raw = cv2.imencode(".jpg", cv2.resize(work, (640, int(work.shape[0] * 640 / work.shape[1]))),
+                           [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
+        dev = render(work, w, per, plan, info, out_w=960)
+        return raw, cv2.imencode(".jpg", dev, [cv2.IMWRITE_JPEG_QUALITY, 75])[1].tobytes()
 
     def dev_image(self, work, w, plan, width=1280):
         from .ui.devview import render
@@ -192,8 +218,14 @@ class Reporter:
                 z.writestr("now_dev.jpg", cv2.imencode(".jpg", now_dev, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes())
                 z.writestr("now_raw.png", cv2.imencode(".png", work)[1].tobytes())
             t_end = shots[-1][0] if shots else 0
-            for t, raw, dev in shots:
+            for shot in shots:
+                t = shot[0]
                 k = f"{t - t_end:+05.0f}s".replace("+", "p").replace("-", "m")
+                try:
+                    raw, dev = self._shot_jpgs(shot)
+                except Exception:  # noqa: BLE001 - one bad picture must not lose the report
+                    continue
+                time.sleep(0.05)             # in the background, in small bites: we may be driving
                 z.writestr(f"dev_{k}.jpg", dev)
                 z.writestr(f"raw_{k}.jpg", raw)
             if rows:
@@ -219,6 +251,7 @@ class Reporter:
                 st = dict(a.perception.status())
                 st["input"] = getattr(a.actuator, "kind", "keyboard")
                 st["fps"] = getattr(a, "fps", 0.0)
+                st["perf"] = a.perf_status() if hasattr(a, "perf_status") else {}
                 st["proc_size"] = getattr(a, "proc_size", None)
                 st["game_rect"] = getattr(a, "game_rect", None)
                 st["ui_rect"] = getattr(a, "ui_rect", None)
@@ -250,6 +283,10 @@ class Reporter:
         try:
             st = a.perception.status()
             L.append("engine: " + ", ".join(f"{k}={_num(v)}" for k, v in st.items() if k not in ("detector",)))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            L.append(perf_line(a.perf_status()))
         except Exception:  # noqa: BLE001
             pass
         try:

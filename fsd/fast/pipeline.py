@@ -161,6 +161,15 @@ class FastPerception:
         from ..perception.ego_shape import EgoHome
         self.home = EgoHome(self.ego_home, W, H)
         self.ego_shape = EgoShape()
+        # after a window size change, everything remembered in the old picture's pixels is void
+        self.obstacles = ObstacleFinder()
+        self.road_model = RoadModel()
+        self.vo = VisualOdometry()
+        self.exposure = AutoExposure()
+        self.autocal = AutoCalibrator(self.cal)
+        from .autocal import Bootstrap
+        self.bootstrap = Bootstrap(self.cal)
+        self._cal_trial = None
 
     def _self_calibrate(self, res, W: int, H: int, rear, t: float):
         """Camera self-calibration with two safety rules:

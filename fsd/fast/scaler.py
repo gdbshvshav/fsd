@@ -30,6 +30,12 @@ def shrink_to(frame: np.ndarray, width: int) -> np.ndarray:
     return frame
 
 
+def _pack(view: np.ndarray) -> np.ndarray:
+    """Contiguous copy of a BGRA slice, moving whole pixels instead of single bytes."""
+    h, w = view.shape[:2]
+    return np.ascontiguousarray(view.view(np.uint32)[:, :, 0]).view(np.uint8).reshape(h, w, 4)
+
+
 class FramePair:
     """The two working sizes of one captured frame."""
 
@@ -37,9 +43,15 @@ class FramePair:
 
     def __init__(self, frame: np.ndarray, work_w: int = 960, fine_w: int = 1920):
         self.full_h, self.full_w = frame.shape[:2]
-        if frame.ndim == 3 and frame.shape[2] == 4:
-            frame = frame[:, :, :3]          # BGRA from the capture: a view, no copy (see capture.py)
-        self.fine = shrink_to(frame, fine_w)  # usually a strided view: copied only where needed
+        # BGRA from the capture: shrink all 4 channels and drop the 4th from the SMALL picture. A
+        # [:, :, :3] view of the big one can't be resized directly: OpenCV first copied it pixel
+        # by pixel (~15 ms per 2560x1440 frame, on the control thread). Same pixels come out.
+        fine = shrink_to(frame, fine_w)
+        if fine.ndim == 3 and fine.shape[2] == 4:
+            if fine.strides[1] != 4:          # every 2nd pixel of a 4K frame: pack it (32 bits at a time)
+                fine = _pack(fine)
+            fine = cv2.cvtColor(fine, cv2.COLOR_BGRA2BGR)
+        self.fine = fine
         self.work = shrink_to(self.fine, work_w)
         if not self.work.flags["C_CONTIGUOUS"]:
             self.work = np.ascontiguousarray(self.work)

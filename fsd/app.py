@@ -20,8 +20,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import cv2
-import numpy as np
+# numpy's maths library starts a thread per core in EVERY process; our arrays are tiny, so those
+# threads only take cores from each other. Must be set before numpy loads; the workers inherit it.
+for _v in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS"):
+    os.environ.setdefault(_v, "1")
+
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
 
 from .capture import Capture, FileSource
 from .control.camera_aim import CameraAim
@@ -39,7 +44,7 @@ from .planning.planner import Planner
 from .settings import Settings
 from .ui.draw_debug import annotate
 from .updater import RESTART_CODE, Updater
-from .winput import VK, Actuator, InputMonitor, roblox_client_rect, roblox_focused
+from .winput import VK, Actuator, InputMonitor, boost_process, roblox_client_rect, roblox_focused
 from .world import Mode, Plan, World
 
 LOG_DIR = Path(__file__).resolve().parent.parent / "data" / "logs"
@@ -61,6 +66,27 @@ def log_error(where: str) -> str:
     return last[:120]
 
 
+class StageTimer:
+    """Smoothed milliseconds per part of one control step (goes into every report)."""
+
+    def __init__(self):
+        self.ms: dict[str, float] = {}
+        self._t = time.perf_counter()
+
+    def start(self) -> None:
+        self._t = time.perf_counter()
+
+    def mark(self, name: str) -> None:
+        """Time since the previous mark belongs to `name`."""
+        now = time.perf_counter()
+        self.put(name, (now - self._t) * 1000)
+        self._t = now
+
+    def put(self, name: str, ms: float) -> None:
+        old = self.ms.get(name)
+        self.ms[name] = ms if old is None else 0.95 * old + 0.05 * ms
+
+
 @dataclass
 class Snapshot:
     world: World | None = None
@@ -74,6 +100,11 @@ class Snapshot:
 
 class App:
     def __init__(self, source: str | None = None, dry_run: bool = False):
+        self.boost = boost_process()             # Windows: don't slow us down behind the game
+        cv2.setNumThreads(2)                     # the heavy vision has its own processes
+        sys.setswitchinterval(0.001)             # the driving loop gets Python back from the dashboard in 1 ms, not 5
+        self.timer = StageTimer()
+        self.ui_fps = self.ui_draw_ms = 0.0      # filled in by the dashboard
         self.settings = Settings.load()
         self.store = ParamStore()
         self.store.vehicle = self.settings.vehicle
@@ -85,7 +116,7 @@ class App:
         # falls back to one process automatically
         from .fast.parallel import make_perception
         self.perception = make_perception(self.settings, on_calibrated=self.settings.save,
-                                          use_detector=self._want_yolo() and bool(os.environ.get("FSD_YOLO")))
+                                          use_detector=bool(os.environ.get("FSD_YOLO")) and self._want_yolo())
         self.planner = Planner()
         self.lat = LateralController()
         self.lon = SpeedController()
@@ -446,20 +477,28 @@ class App:
         last_dbg = 0.0
         frames_n, fps_t = 0, time.perf_counter()
         dbg = None
+        tm = self.timer
+        tm.start()
+        step_t, cpu_t = time.perf_counter(), time.thread_time()
         while not self._stop.is_set():
             frame, stamp, seq = self.capture.latest()
             if frame is None or seq == last_seq:
                 time.sleep(0.002)
                 continue
             last_seq = seq
+            tm.mark("wait")
+            tm.put("capture_age", (time.perf_counter() - stamp) * 1000)
+            self.capture_size = frame.shape[1], frame.shape[0]
             pair = self.prep(frame)
             frame = pair.work
+            tm.mark("prep")
             now = time.perf_counter()
             dt = min(0.5, now - last_t)
             last_t = now
             p = self.store.snapshot()
 
             w = self.perception.process(frame, p, t=now, fine=pair.fine)
+            tm.mark("process")
             new_core = p.get("drive_core", 1.0) > 0.5
             if new_core:
                 # filtered speed / yaw / lanes (see fsd/drive); the vision uses our yaw next frame
@@ -469,6 +508,7 @@ class App:
                 self.perception.yaw_hint = w.yaw_rate
             self.actuator.speed_kph = w.speed_kph
 
+            tm.mark("driver")
             # pause (don't steer) if Roblox lost focus, so keys never go to another app
             focused = self.dry_run or isinstance(self.capture, FileSource) or roblox_focused()
             active = self.engaged and focused
@@ -480,6 +520,7 @@ class App:
 
             self.planner.frame = frame
             plan = self.planner.step(w, p, active, now)
+            tm.mark("planner")
             # turn signals FSD decided on (lane change, merge, chosen turn): tap Q / E
             for key in self.planner.auto.blinker.pop_taps():
                 if active:
@@ -535,8 +576,12 @@ class App:
             # debug picture only for the old map view's camera thumbnail
             if self.want_debug_img and now - last_dbg > 0.25:
                 last_dbg = now
-                small = annotate(frame, w, self.perception, plan)
-                dbg = cv2.resize(small, (640, int(small.shape[0] * 640 / small.shape[1])), interpolation=cv2.INTER_AREA)
+                try:
+                    small = annotate(frame, w, self.perception, plan)
+                    dbg = cv2.resize(small, (640, int(small.shape[0] * 640 / small.shape[1])),
+                                     interpolation=cv2.INTER_AREA)
+                except Exception:  # noqa: BLE001 - a picture for the dashboard must never stop the driving
+                    dbg = None
 
             frames_n += 1
             if now - fps_t > 1.0:
@@ -554,10 +599,32 @@ class App:
             st.update({"fps": self.fps, "params": self.store.version, "log": list(self.learner.log)})
             st.update(self.driver.status())
             st["road_kind"] = self.planner.road_kind
+            st["stages_ms"] = dict(tm.ms)
             if self.learner.busy:
                 st["log"] = st["log"] + [self.learner.busy]
             with self._lock:
                 self._snap = Snapshot(w, plan, self.engaged, dbg, st, self.trainrec.on, self.trainrec.count)
+            tm.mark("rest")
+            t_end, c_end = time.perf_counter(), time.thread_time()
+            tm.put("total", (t_end - step_t) * 1000)
+            tm.put("cpu", (c_end - cpu_t) * 1000)
+            step_t, cpu_t = t_end, c_end
+
+    def perf_status(self) -> dict:
+        """Where the time goes, for status.json and summary.txt in the reports."""
+        try:
+            st = self.perception.status()
+        except Exception:  # noqa: BLE001
+            st = {}
+        return {
+            "stages_ms": {k: round(v, 2) for k, v in self.timer.ms.items()},
+            "loop_fps": round(self.fps, 1), "cpus": os.cpu_count(), "boost": self.boost,
+            "worker_boost": st.get("worker_boost", ""),
+            "vision_ms": round(st.get("vision_ms", 0.0), 1), "vision_cpu_ms": round(st.get("vision_cpu_ms", 0.0), 1),
+            "capture": self.capture.backend, "capture_fps": round(getattr(self.capture, "captured_fps", 0.0), 1),
+            "capture_size": "x".join(map(str, getattr(self, "capture_size", ()))),
+            "ui_fps": round(self.ui_fps, 1), "ui_draw_ms": round(self.ui_draw_ms, 1),
+        }
 
     # ------------------------------------------------------------------ lifecycle
     def start(self) -> None:

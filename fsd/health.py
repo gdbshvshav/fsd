@@ -46,6 +46,10 @@ def check(status: dict, world, fps: float, seconds_running: float) -> HealthRepo
     if lanes_fps is not None:
         r.add(lanes_fps >= 15, f"lane detection {lanes_fps:.0f}/s",
               "the vision workers are starved: close heavy programs")
+    ms = status.get("stages_ms")
+    if ms and fps < 50:
+        r.lines.append("INFO one step (ms): " + ", ".join(
+            f"{k} {ms.get(k, 0):.0f}" for k in ("wait", "prep", "process", "driver", "planner", "rest", "total")))
     # speedometer
     if world is not None and world.speed_valid:
         how = "road motion" if status.get("visual_speed") else "speedometer"

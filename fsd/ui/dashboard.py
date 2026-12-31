@@ -36,6 +36,8 @@ GREEN = (60, 210, 110)
 GREY_CAR = (150, 154, 164)
 LEAD_CAR = (90, 150, 255)
 
+GREY_LUT = (np.arange(256, dtype=np.float32) * 0.38 + 14).astype(np.uint8)     # the dimmed game picture
+
 MODE_TEXT = {
     Mode.OFF: "FSD available - press F1", Mode.CRUISE: "Full Self-Driving", Mode.FOLLOW: "Following",
     Mode.STOPPING: "Stopping", Mode.STOPPED: "Stopped", Mode.STOP_WAIT: "Stop - checking cross traffic",
@@ -314,20 +316,39 @@ class Dashboard:
                 self._move_window(cx - self._drag[0], cy - self._drag[1])
             self._set_visible(self.app.ui_visible)
             self._keep_on_top()
-            try:
-                self.draw(dt)
-            except Exception:  # noqa: BLE001 - a drawing glitch must never close the app
-                from ..app import log_error
-                log_error("dashboard draw")
-                self.screen.fill(BG)
-            pygame.display.flip()
-            dt = self.clock.tick(self.ui_fps) / 1000.0
+            if self.app.ui_visible:                      # hidden with F9: nothing to draw
+                t0 = time.perf_counter()
+                try:
+                    self.draw(dt)
+                except Exception:  # noqa: BLE001 - a drawing glitch must never close the app
+                    self._log_draw_error()
+                    self.screen.fill(BG)
+                pygame.display.flip()
+                self.app.ui_draw_ms = 0.9 * getattr(self.app, "ui_draw_ms", 0.0) + 100 * (time.perf_counter() - t0)
+            dt = self.clock.tick(self._target_fps()) / 1000.0
+            self.app.ui_fps = self.clock.get_fps() if self.app.ui_visible else 0.0
         if self.reopen and running and not self.app.restart_wanted:
             pygame.quit()
             return
         self.reopen = False
         self.app.shutdown()
         pygame.quit()
+
+    def _target_fps(self) -> int:
+        """Driving comes first: when the control loop is slow the dashboard redraws less, because
+        both share Python's one lock. Dragging the window stays smooth."""
+        loop = getattr(self.app, "fps", 0.0)
+        slow = getattr(self, "_slow", False)
+        self._slow = slow = bool(loop) and loop < (32 if slow else 25)     # hysteresis: no flip-flopping
+        return min(self.ui_fps, 12) if slow and not self._drag else self.ui_fps
+
+    def _log_draw_error(self) -> None:
+        """At most one every 5 s: a repeating glitch used to write to disk (and Discord) 30x a second."""
+        now = time.time()
+        if now - getattr(self, "_err_t", 0.0) > 5.0:
+            self._err_t = now
+            from ..app import log_error
+            log_error("dashboard draw")
 
     def _key(self, ev) -> bool:
         if self.app.prompt_open:
@@ -482,8 +503,11 @@ class Dashboard:
         Wv, Hv = self.W, self.H
         # the camera picture only changes when the game frame does: rebuild it then, not 60x a
         # second (that work competed with the driving loop for the same CPU lock)
+        # and at most ~20x a second: the text and gauges on top still move at full speed
         key = (id(getattr(self.app, "_last_work", None)), Wv, Hv, id(w), id(plan))
-        if key == getattr(self, "_cam_key", None) and getattr(self, "_cam_surf", None) is not None:
+        now = time.perf_counter()
+        if getattr(self, "_cam_surf", None) is not None and self._cam_surf.get_size() == (Wv, Hv) \
+                and (key == self._cam_key or now - self._cam_t < 0.045):
             self.screen.blit(self._cam_surf, (0, 0))
             self._draw_hud(snap, w, plan)
             return
@@ -493,12 +517,14 @@ class Dashboard:
             self._text(self.f_med, "Waiting for the game screen...", DIM, (Wv // 2, Hv // 2), "center")
             return
         g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        out = cv2.cvtColor((g.astype(np.float32) * 0.38 + 14).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+        out = cv2.cvtColor(cv2.LUT(g, GREY_LUT), cv2.COLOR_GRAY2BGR)
         per = self.app.perception
         geo = per.geo
         mask = np.zeros((Hv, Wv), np.uint8)
         if w is not None and geo is not None:
-            pw, ph = self.app.proc_size
+            # the size everything was measured in (not the newest picture's: the window may just
+            # have been resized)
+            pw, ph = geo.W, geo.H
             sx, sy = Wv / pw, Hv / ph
 
             def to_view(pts_vehicle):
@@ -534,7 +560,7 @@ class Dashboard:
 
             # lane paint: the real paint pixels, only along the lines FSD found
             res = getattr(per, "last_screen", None)
-            if res is not None and res.masks is not None:
+            if res is not None and res.masks is not None and res.masks.paint.shape[:2] == (ph, pw):
                 near = np.zeros((ph, pw), np.uint8)
                 for pts, ego, yel in res.chains_screen:
                     if len(pts) > 1:
@@ -567,17 +593,16 @@ class Dashboard:
                 if o.kind == "light" and o.extra.get("state") not in ("red", "yellow", "green"):
                     continue
                 cut(o.box, 0.0 if o.kind == "light" else 0.04)
-        out[mask > 0] = img[mask > 0]
+        cv2.copyTo(img, mask, out)
         # lead car + stop point: small labels only
         if w is not None and geo is not None and plan is not None:
-            pw, ph = self.app.proc_size
-            sx, sy = Wv / pw, Hv / ph
+            sx, sy = Wv / geo.W, Hv / geo.H
             if plan.lead is not None:
                 x1, y1, x2, y2 = plan.lead.box
                 cv2.putText(out, f"{plan.lead.x:.0f} m", (int(x1 * sx), max(12, int(y1 * sy) - 5)), 0, 0.5,
                             (255, 170, 60), 1, cv2.LINE_AA)
-        surf = pygame.image.frombuffer(out[:, :, ::-1].tobytes(), (Wv, Hv), "RGB")
-        self._cam_key, self._cam_surf = key, surf
+        surf = pygame.image.frombuffer(cv2.cvtColor(out, cv2.COLOR_BGR2RGB), (Wv, Hv), "RGB").convert()
+        self._cam_key, self._cam_surf, self._cam_t = key, surf, now
         self.screen.blit(surf, (0, 0))
         self._draw_hud(snap, w, plan)
 

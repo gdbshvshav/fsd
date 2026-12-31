@@ -26,6 +26,17 @@ class Capture:
         self._thread: threading.Thread | None = None
         self.backend = "none"
         self.error = ""
+        # A full-screen copy is 15 MB (2560x1440) to 33 MB (4K). Only make one when somebody is
+        # going to use it: latest() asks for the next frame, the capture thread then fetches the
+        # newest one. A loop that keeps up asks ahead (no waiting); a slow one asks when it is
+        # ready, so it never works on a frame that got old in the meantime.
+        self._want = threading.Event()
+        self._want.set()
+        self._served = 0
+        self._served_t = 0.0
+        self._gap = 1.0
+        self.captured_fps = 0.0
+        self._n, self._n_t = 0, time.perf_counter()
 
     def start(self) -> "Capture":
         self._thread = threading.Thread(target=self._run, name="capture", daemon=True)
@@ -38,13 +49,32 @@ class Capture:
     def latest(self) -> tuple[np.ndarray | None, float, int]:
         """Newest frame - may have 4 channels (BGRA); use bgr() or FramePair to get BGR."""
         with self._lock:
-            return self._frame, self._stamp, self._seq
+            out = self._frame, self._stamp, self._seq
+            if self._seq != self._served:
+                now = time.perf_counter()
+                self._gap = 0.8 * self._gap + 0.2 * min(1.0, now - self._served_t)
+                self._served, self._served_t = self._seq, now
+                if self._gap < 1.5 / self.fps:
+                    self._want.set()
+            else:
+                self._want.set()
+        return out
+
+    def _wait_wanted(self) -> bool:
+        """Capture thread: wait until a frame is wanted (or 0.25 s, so there's always a recent one)."""
+        self._want.wait(0.25)
+        self._want.clear()
+        return not self._stop.is_set()
 
     def _publish(self, frame: np.ndarray) -> None:
         with self._lock:
             self._frame = frame
             self._stamp = time.perf_counter()
             self._seq += 1
+            self._n += 1
+            if self._stamp - self._n_t >= 1.0:
+                self.captured_fps = self._n / (self._stamp - self._n_t)
+                self._n, self._n_t = 0, self._stamp
 
     def _run(self) -> None:
         """Keeps capturing no matter what: Roblox going fullscreen, alt-tab, display
@@ -73,10 +103,20 @@ class Capture:
         cam.start(target_fps=self.fps, video_mode=True)
         self.backend = "dxcam"
         try:
-            while not self._stop.is_set():
+            empty = 0
+            while self._wait_wanted():
                 f = cam.get_latest_frame()
                 if f is not None:
                     self._publish(f)
+                    empty = 0
+                    continue
+                # None = dxcam's own thread died (display mode change...). It then returns None
+                # at once, forever: don't spin on it, start over.
+                empty += 1
+                self._want.set()
+                time.sleep(0.02)
+                if empty > 25:
+                    raise RuntimeError("no frames")
         finally:
             cam.stop()
 
@@ -87,7 +127,7 @@ class Capture:
         period = 1.0 / self.fps
         with mss.mss() as sct:
             mon = sct.monitors[self.monitor + 1] if len(sct.monitors) > self.monitor + 1 else sct.monitors[1]
-            while not self._stop.is_set():
+            while self._wait_wanted():
                 t0 = time.perf_counter()
                 self._publish(np.asarray(sct.grab(mon)))      # BGRA, see FramePair
                 dt = time.perf_counter() - t0

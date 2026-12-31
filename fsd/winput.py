@@ -107,12 +107,22 @@ if IS_WIN:
         user32.GetWindowTextW(hwnd, buf, n + 1)
         return buf.value
 
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+    def _is_ours(hwnd) -> bool:
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return pid.value == kernel32.GetCurrentProcessId()
+
     def roblox_client_rect() -> tuple[int, int, int, int] | None:
         """Screen rectangle (x, y, w, h) of the Roblox game area, or None."""
         found = []
 
         def cb(hwnd, _):
-            if user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd) and _title(hwnd) == "Roblox":
+            # never ask our OWN windows for their title: that waits for the dashboard thread to answer
+            if user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd) and not _is_ours(hwnd) \
+                    and _title(hwnd) == "Roblox":
                 found.append(hwnd)
             return True
         user32.EnumWindows(WNDENUMPROC(cb), 0)
@@ -155,8 +165,56 @@ if IS_WIN:
         _send(INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(0, 0, ctypes.c_uint32(int(clicks) * 120).value,
                                                     MOUSEEVENTF_WHEEL, 0, 0)))
 
+    _fg = {"hwnd": None, "t": 0.0, "title": ""}
+
     def foreground_title() -> str:
-        return _title(user32.GetForegroundWindow())
+        """Title of the active window. Called every control step, so: the window itself is checked
+        every time, its title only when the window changed (or twice a second). Our own window
+        is never asked - Windows would make the control loop wait for the dashboard to redraw."""
+        hwnd = user32.GetForegroundWindow()
+        now = time.perf_counter()
+        if hwnd == _fg["hwnd"] and now - _fg["t"] < 0.5:
+            return _fg["title"]
+        title = "" if not hwnd or _is_ours(hwnd) else _title(hwnd)
+        _fg.update(hwnd=hwnd, t=now, title=title)
+        return title
+
+    class _PowerThrottling(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_uint32) for n in ("Version", "ControlMask", "StateMask")]
+
+    def boost_process() -> str:
+        """Ask Windows not to slow this process down while Roblox is the active window.
+
+        Windows 11 may run background programs at a low clock speed / on the slow cores
+        ("efficiency mode") and ignore their timer requests. This opts out, and raises the
+        priority one step (never high/realtime: the game must stay smooth). Returns a short
+        description of what worked; failing is harmless."""
+        done = []
+        try:
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.GetCurrentProcess.restype = wintypes.HANDLE
+            k.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+            k.SetProcessInformation.restype = wintypes.BOOL
+            k.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k.SetPriorityClass.restype = wintypes.BOOL
+            me = k.GetCurrentProcess()
+            process_power_throttling, speed, timer = 4, 0x1, 0x4
+            for mask, text in ((speed | timer, "throttling off"), (speed, "throttling off (speed only)")):
+                st = _PowerThrottling(1, mask, 0)            # Windows 10 doesn't know the timer bit
+                if k.SetProcessInformation(me, process_power_throttling, ctypes.byref(st), ctypes.sizeof(st)):
+                    done.append(text)
+                    break
+            else:
+                done.append(f"throttling not changed (error {ctypes.get_last_error()})")
+            above_normal = 0x8000
+            done.append("priority above normal" if k.SetPriorityClass(me, above_normal) else "priority normal")
+        except Exception as e:  # noqa: BLE001 - only a speed-up, never needed to run
+            done.append(f"failed: {type(e).__name__}")
+        try:
+            ctypes.WinDLL("winmm").timeBeginPeriod(1)
+        except Exception:  # noqa: BLE001
+            pass
+        return ", ".join(done)
 else:  # ---------------- stubs for Linux/macOS (tests, replays) ----------------
     LOG: list[tuple] = []
 
@@ -177,6 +235,9 @@ else:  # ---------------- stubs for Linux/macOS (tests, replays) ---------------
 
     def foreground_title() -> str:
         return "Roblox"
+
+    def boost_process() -> str:
+        return "not Windows"
 
     def roblox_client_rect():
         return None

@@ -65,8 +65,8 @@ def annotate(img: np.ndarray, w, per, plan=None) -> np.ndarray:
     cv2.polylines(out, [q.astype(np.int32)], True, (0, 255, 0), 1)
 
     # bird's-eye panel
-    dbg = per.lanes.debug
-    if dbg.bev is not None:
+    dbg = getattr(getattr(per, "lanes", None), "debug", None)      # the multi-core engine has no such panel
+    if dbg is not None and dbg.bev is not None:
         bev = dbg.bev.copy()
         m = dbg.mask > 0
         bev[m] = (0, 0, 255)
